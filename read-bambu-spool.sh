@@ -57,6 +57,45 @@ while getopts "lvh" opt; do
 done
 
 # ==========================================
+# PREFLIGHT CHECKS
+# ==========================================
+
+# Validate PM3_CLIENT binary exists and is executable
+if [[ ! -f "$PM3_CLIENT" ]]; then
+    echo -e "${RED}[✗]${NC} PM3_CLIENT binary not found: ${WHITE}${PM3_CLIENT}${NC}"
+    echo -e "    Set ${CYAN}PM3_CLIENT${NC} to the path of your proxmark3 client binary."
+    echo -e "    Example: ${GRAY}PM3_CLIENT=/usr/local/bin/proxmark3 $0${NC}"
+    exit 1
+fi
+
+if [[ ! -x "$PM3_CLIENT" ]]; then
+    echo -e "${RED}[✗]${NC} PM3_CLIENT binary is not executable: ${WHITE}${PM3_CLIENT}${NC}"
+    echo -e "    Try: ${GRAY}chmod +x ${PM3_CLIENT}${NC}"
+    exit 1
+fi
+
+# Verify the binary actually loads (catches dyld / missing library errors)
+smoke_test_err=$("$PM3_CLIENT" --help 2>&1 >/dev/null)
+smoke_test_exit=$?
+if [[ $smoke_test_exit -ne 0 ]]; then
+    echo -e "${RED}[✗]${NC} PM3_CLIENT binary failed to run: ${WHITE}${PM3_CLIENT}${NC}"
+    if echo "$smoke_test_err" | grep -qiE "(dyld|Symbol not found|Library not loaded)"; then
+        echo -e "    ${RED}Missing dependency:${NC}"
+        echo "$smoke_test_err" | grep -iE "(dyld|Symbol not found|Library not loaded|Referenced from|Expected in)" | head -5 | while IFS= read -r line; do
+            echo -e "    ${GRAY}${line}${NC}"
+        done
+        echo -e "    ${YELLOW}Try rebuilding proxmark3 or reinstalling its dependencies.${NC}"
+    else
+        echo -e "    ${GRAY}${smoke_test_err}${NC}" | head -5
+    fi
+    exit 1
+fi
+
+if [[ "$VERBOSE" == "true" ]]; then
+    echo -e "${GRAY}[*] PM3_CLIENT: ${PM3_CLIENT}${NC}"
+fi
+
+# ==========================================
 # HELPER FUNCTIONS
 # ==========================================
 
@@ -91,6 +130,8 @@ print_waiting() {
 }
 
 # Run PM3 command, returns output
+# Sets global PM3_STDERR with stderr from last command for error inspection
+PM3_STDERR=""
 run_pm3_command() {
     local cmd="$1"
     local description="$2"
@@ -108,13 +149,31 @@ run_pm3_command() {
     fi
     
     local output
-    output=$("$PM3_CLIENT" "$port" -c "$cmd" 2>&1)
+    local stderr_file
+    stderr_file=$(mktemp)
+    output=$("$PM3_CLIENT" "$port" -c "$cmd" 2>"$stderr_file")
     local exit_code=$?
+    PM3_STDERR=$(cat "$stderr_file")
+    rm -f "$stderr_file"
     
     if [[ "$VERBOSE" == "true" && "$quiet" != "true" ]]; then
         echo -e "${GRAY}────────────────────────────────────────${NC}" >&2
-        echo -e "${GRAY}$output${NC}" | head -50 >&2
+        echo -e "${GRAY}${output}${PM3_STDERR:+\n${PM3_STDERR}}${NC}" | head -50 >&2
         echo -e "${GRAY}────────────────────────────────────────${NC}" >&2
+    fi
+    
+    # Detect fatal client errors (dyld, segfault, missing symbols, etc.)
+    local combined="${output}${PM3_STDERR}"
+    if echo "$combined" | grep -qiE "(dyld|Symbol not found|segmentation fault|Segfault|SIGABRT|SIGSEGV|Killed|Bus error|illegal instruction)"; then
+        print_error "Proxmark3 client crashed!" >&2
+        echo -e "${RED}    Error details:${NC}" >&2
+        echo "$combined" | grep -iE "(dyld|Symbol not found|Referenced from|Expected in|segmentation|SIGABRT|SIGSEGV|Killed|Bus error|illegal)" | head -5 | while IFS= read -r line; do
+            echo -e "    ${GRAY}${line}${NC}" >&2
+        done
+        echo -e "    ${YELLOW}This usually means the proxmark3 client binary has a dependency issue.${NC}" >&2
+        echo -e "    ${YELLOW}Try rebuilding: ${WHITE}cd /path/to/proxmark3 && make clean && make -j${NC}" >&2
+        echo "$output"
+        return 2  # special exit code for fatal client errors
     fi
     
     echo "$output"
@@ -465,16 +524,17 @@ parse_dump_file() {
 # MAIN EXECUTION
 # ==========================================
 
-# Check for Proxmark3 connection on startup
+# Check for Proxmark3 USB device on startup
 check_connection() {
     local port
     port=$(find_port)
     if [[ -z "$port" ]]; then
-        print_error "No Proxmark3 detected"
+        print_error "No Proxmark3 USB device detected"
         echo -e "       Please connect your Proxmark3 via USB"
         return 1
     fi
-    print_success "Connected to Proxmark3 on ${CYAN}${port}${NC}"
+    print_success "Proxmark3 USB device found on ${CYAN}${port}${NC}"
+    print_info "Using client: ${CYAN}${PM3_CLIENT}${NC}"
     return 0
 }
 
@@ -500,12 +560,57 @@ if [[ "$LOOP_MODE" == "true" ]]; then
         # Show that we're actively scanning
         echo -ne "\r${BLUE}[*]${NC} Scanning for spool...                                    "
         
+        # Check Proxmark3 is still connected
+        if [[ -z "$(find_port)" ]]; then
+            echo ""
+            print_error "Proxmark3 disconnected! Waiting for reconnection..."
+            while [[ -z "$(find_port)" ]]; do
+                sleep "$POLL_INTERVAL"
+            done
+            print_success "Proxmark3 reconnected"
+            continue
+        fi
+        
         # Quick check for tag presence (capture output regardless of exit code)
         log=$(run_pm3_command "hf search" "Searching" true 2>&1)
+        pm3_exit=$?
         
-        # Check for actual communication errors (not just "no tag found")
-        if echo "$log" | grep -qE "(cannot communicate|ERROR|not found|No such file)"; then
-            echo -e "\r${YELLOW}[!]${NC} Proxmark3 not responding, retrying...                 "
+        # Fatal client error (exit code 2 = crash detected in run_pm3_command)
+        if [[ $pm3_exit -eq 2 ]]; then
+            echo ""
+            print_error "Proxmark3 client has a fatal error (see above). Cannot continue."
+            exit 1
+        fi
+        
+        # Check if port is busy (proxmark3 client open elsewhere)
+        if echo "$log" | grep -qiE "(locked|busy|already in use|exclusive|cannot open|could not open)"; then
+            echo ""
+            print_error "Proxmark3 port is busy - is another client already connected?"
+            echo -e "    ${YELLOW}Close any other proxmark3 sessions and try again.${NC}"
+            exit 1
+        fi
+        
+        # Check for communication errors with the device
+        if echo "$log" | grep -qiE "(cannot communicate with|Proxmark3 not found)"; then
+            echo -e "\r${YELLOW}[!]${NC} Proxmark3 communication error, retrying...             "
+            sleep "$POLL_INTERVAL"
+            continue
+        fi
+        
+        # Check for other unexpected errors (but not "no tag" which is normal)
+        if [[ $pm3_exit -ne 0 ]] && ! echo "$log" | grep -qiE "(no known|can.t select)"; then
+            echo ""
+            print_warning "Unexpected error from Proxmark3 (exit code: $pm3_exit)"
+            # Show stderr if available
+            if [[ -n "$PM3_STDERR" ]]; then
+                echo "$PM3_STDERR" | head -5 | while IFS= read -r line; do
+                    echo -e "    ${GRAY}${line}${NC}"
+                done
+            fi
+            # Show relevant lines from stdout (skip banner noise)
+            echo "$log" | grep -iE "(error|fail|unable|timeout|refused|denied|locked|busy|cannot|could not|warning)" | head -5 | while IFS= read -r line; do
+                echo -e "    ${GRAY}${line}${NC}"
+            done
             sleep "$POLL_INTERVAL"
             continue
         fi
@@ -570,10 +675,24 @@ else
     
     # STEP 1: Find UID
     log=$(run_pm3_command "hf search" "Searching for tag")
+    pm3_exit=$?
+    
+    # Check for fatal client errors first
+    if [[ $pm3_exit -eq 2 ]]; then
+        exit 1
+    fi
+    
     uid=$(echo "$log" | grep -oE "UID: [0-9A-Fa-f ]+" | head -1 | sed 's/UID: //' | tr -d ' ')
     
     if [[ -z "$uid" ]]; then
-        print_error "No tag found. Place a spool on the reader."
+        if [[ $pm3_exit -ne 0 ]]; then
+            print_error "Proxmark3 command failed (exit code: $pm3_exit)"
+            if [[ -n "$PM3_STDERR" ]]; then
+                echo -e "    ${GRAY}${PM3_STDERR}${NC}" | head -5
+            fi
+        else
+            print_error "No tag found. Place a spool on the reader."
+        fi
         exit 1
     fi
     
